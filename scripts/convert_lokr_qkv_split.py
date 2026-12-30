@@ -20,6 +20,9 @@ names canonicalize to `.none`, so nothing is refused. Every other module
 Usage:
     python3 scripts/convert_lokr_qkv_split.py <in.safetensors> <out.safetensors>
     python3 scripts/convert_lokr_qkv_split.py --self-test   # no input file needed
+
+Memory: the output is streamed, so the peak is the input plus one module's kron
+(~2 GB on a 9B adapter), never the whole re-exported file.
 """
 import json
 import struct
@@ -72,46 +75,84 @@ def bf16_to_f32(raw: bytes, shape) -> np.ndarray:
     return (u.astype(np.uint32) << 16).view(np.float32)
 
 
-def convert(hdr: dict, blobs: dict, meta, n_double: int) -> dict:
+def out_plan(hdr: dict, blobs: dict, n_double: int) -> list:
+    """Sorted (key, dtype, shape, nbytes, fused-stem-or-None) output layout.
+
+    Lengths come from shapes and the verbatim blobs, so the header -- and every
+    offset in it -- is known before any tensor is materialized.
+    """
     fused = fused_stems(n_double)
-    out = {}
+    plan = []
     for name in sorted(hdr):
         v = hdr[name]
         stem = stem_of(name)
         if stem not in fused:
-            out[name] = (v["dtype"], v["shape"], blobs[name])  # unchanged, verbatim
+            plan.append((name, v["dtype"], v["shape"], len(blobs[name]), None))
             continue
         if name.endswith(".lokr_w1") or name.endswith(".alpha"):
             continue  # the fused module's own factors: the children carry their own
         canon, targets = fused[stem]
-        w1 = bf16_to_f32(blobs[stem + ".lokr_w1"], hdr[stem + ".lokr_w1"]["shape"]).astype(np.float64)
-        w2 = bf16_to_f32(blobs[stem + ".lokr_w2"], v["shape"]).astype(np.float64)
-        delta = np.kron(w1, w2)  # [12288, 4096], rows = out, cols = in
-        rows = delta.shape[0] // 3
-        for j, tgt in enumerate(targets):
-            out[f"{canon}.{tgt}.lokr_w1"] = ("BF16", [1, 1], f32_to_bf16(np.ones((1, 1), np.float32)))
-            out[f"{canon}.{tgt}.lokr_w2"] = ("BF16", [rows, delta.shape[1]],
-                                             f32_to_bf16(delta[j * rows:(j + 1) * rows, :]))
-            out[f"{canon}.{tgt}.alpha"] = ("BF16", [], blobs[stem + ".alpha"])
+        w1s, w2s = hdr[stem + ".lokr_w1"]["shape"], v["shape"]
+        rows, cols = (w2s[0] * w1s[0]) // 3, w2s[1] * w1s[1]  # a row THIRD of the delta
+        for tgt in targets:
+            plan.append((f"{canon}.{tgt}.lokr_w1", "BF16", [1, 1], 2, stem))
+            plan.append((f"{canon}.{tgt}.lokr_w2", "BF16", [rows, cols], rows * cols * 2, stem))
+            plan.append((f"{canon}.{tgt}.alpha", "BF16", [], len(blobs[stem + ".alpha"]), stem))
+    plan.sort(key=lambda t: t[0])
+    return plan
+
+
+def module_chunks(blobs: dict, hdr: dict, fused: dict, stem: str) -> dict:
+    """One fused module's re-export: target -> (w1, w2, alpha) blobs."""
+    canon, targets = fused[stem]
+    w1 = bf16_to_f32(blobs[stem + ".lokr_w1"], hdr[stem + ".lokr_w1"]["shape"]).astype(np.float64)
+    w2 = bf16_to_f32(blobs[stem + ".lokr_w2"], hdr[stem + ".lokr_w2"]["shape"]).astype(np.float64)
+    delta = np.kron(w1, w2)  # [12288, 4096], rows = out, cols = in
+    rows = delta.shape[0] // 3
+    out = {}
+    for j, tgt in enumerate(targets):
+        out[tgt] = (
+            f32_to_bf16(np.ones((1, 1), np.float32)),
+            f32_to_bf16(delta[j * rows:(j + 1) * rows, :]),
+            blobs[stem + ".alpha"],
+        )
     return out
 
 
-def write_file(path: str, out: dict, meta) -> None:
-    keys = sorted(out)
+def convert(hdr: dict, blobs: dict, meta, n_double: int) -> dict:
+    fused = fused_stems(n_double)
+    out = {}
+    for k, dt, shape, _, stem in out_plan(hdr, blobs, n_double):
+        if stem is None:
+            out[k] = (dt, shape, blobs[k])  # unchanged, verbatim
+        else:
+            role = k.rsplit(".", 1)[1]
+            out[k] = (dt, shape, module_chunks(blobs, hdr, fused, stem)[k.split(".")[-2]][
+                ("lokr_w1", "lokr_w2", "alpha").index(role)])
+    return out
+
+
+def write_file(path: str, plan: list, blobs: dict, fused: dict, hdr: dict, meta) -> None:
     off = 0
-    hdr, data = {}, bytearray()
-    for k in keys:
-        dt, shape, blob = out[k]
-        hdr[k] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + len(blob)]}
-        data += blob
-        off += len(blob)
+    ohdr = {}
+    for k, dt, shape, n, _ in plan:
+        ohdr[k] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + n]}
+        off += n
     if meta is not None:
-        hdr["__metadata__"] = meta
-    hjson = json.dumps(hdr, separators=(",", ":")).encode()
+        ohdr["__metadata__"] = meta
+    hjson = json.dumps(ohdr, separators=(",", ":")).encode()
     with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(hjson)))
         f.write(hjson)
-        f.write(data)
+        cur, chunks = None, None
+        for k, _, _, _, stem in plan:
+            if stem is None:
+                f.write(blobs[k])
+                continue
+            if stem != cur:  # one module's kron in flight at a time
+                cur, chunks = stem, module_chunks(blobs, hdr, fused, stem)
+            role = k.rsplit(".", 1)[1]
+            f.write(chunks[k.split(".")[-2]][("lokr_w1", "lokr_w2", "alpha").index(role)])
 
 
 def self_test() -> int:
@@ -162,9 +203,10 @@ def main(argv: list[str]) -> int:
     src, dst = argv[0], argv[1]
     hdr, blobs, meta = read_file(src)
     n_double = max((int(k.split(".")[2]) for k in hdr if ".double_blocks." in k), default=-1) + 1
-    out = convert(hdr, blobs, meta, n_double)
-    write_file(dst, out, meta)
-    print(f"{src}: {len(hdr)} tensors -> {dst}: {len(out)} tensors")
+    fused = fused_stems(n_double)
+    plan = out_plan(hdr, blobs, n_double)
+    write_file(dst, plan, blobs, fused, hdr, meta)
+    print(f"{src}: {len(hdr)} tensors -> {dst}: {len(plan)} tensors")
     return 0
 
 
