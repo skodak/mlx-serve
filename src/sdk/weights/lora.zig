@@ -2885,6 +2885,82 @@ test "loadFile reads a LoKr in LyCORIS, SimpleTuner and PEFT spellings, at LyCOR
     try testing.expect(refs.len == 1 and refs[0].kron.ctx != null and refs[0].scale == 1.0);
 }
 
+test "a fused-QKV LoKr re-exported as per-target [1,1]-factor modules loads onto split q/k/v" {
+    try clearMlxError();
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &pbuf);
+    const fused_path = try std.fmt.allocPrint(a, "{s}/fused.safetensors", .{pbuf[0..root_len]});
+    defer a.free(fused_path);
+    const split_path = try std.fmt.allocPrint(a, "{s}/split.safetensors", .{pbuf[0..root_len]});
+    defer a.free(split_path);
+    // The fused module's delta is kron(w1 [2,2], w2 [6,4]) = [12, 8]. Its q/k/v chunks are
+    // the row thirds, and a chunk is not one Kronecker product -- but it is exactly a
+    // [1,1]-factor LoKr, which is what re-exporting the fused source writes.
+    const w1 = [_]f32{ 1, 2, 3, 4 };
+    const w2 = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 };
+    const alpha = [_]f32{1};
+    var fused: [96]f32 = undefined;
+    for (0..2) |i| for (0..2) |j| for (0..6) |k| for (0..4) |l| {
+        fused[(i * 6 + k) * 8 + (j * 4 + l)] = w1[i * 2 + j] * w2[k * 4 + l];
+    };
+    const chunks = [3][32]f32{ fused[0..32].*, fused[32..64].*, fused[64..96].* };
+    const one = [_]f32{1};
+    try writeTestAdapter(a, fused_path, &.{
+        .{ .key = "double_blocks.0.img_attn.qkv.lokr_w1", .vals = &w1, .shape = &.{ 2, 2 } },
+        .{ .key = "double_blocks.0.img_attn.qkv.lokr_w2", .vals = &w2, .shape = &.{ 6, 4 } },
+        .{ .key = "double_blocks.0.img_attn.qkv.alpha", .vals = &alpha, .shape = &.{} },
+    });
+    try testing.expectError(error.LokrFusedSource, loadFile(a, fused_path, .flux2));
+    try writeTestAdapter(a, split_path, &.{
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w1", .vals = &one, .shape = &.{ 1, 1 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.lokr_w2", .vals = &chunks[0], .shape = &.{ 4, 8 } },
+        .{ .key = "transformer_blocks.0.attn.to_q.alpha", .vals = &alpha, .shape = &.{} },
+        .{ .key = "transformer_blocks.0.attn.to_k.lokr_w1", .vals = &one, .shape = &.{ 1, 1 } },
+        .{ .key = "transformer_blocks.0.attn.to_k.lokr_w2", .vals = &chunks[1], .shape = &.{ 4, 8 } },
+        .{ .key = "transformer_blocks.0.attn.to_k.alpha", .vals = &alpha, .shape = &.{} },
+        .{ .key = "transformer_blocks.0.attn.to_v.lokr_w1", .vals = &one, .shape = &.{ 1, 1 } },
+        .{ .key = "transformer_blocks.0.attn.to_v.lokr_w2", .vals = &chunks[2], .shape = &.{ 4, 8 } },
+        .{ .key = "transformer_blocks.0.attn.to_v.alpha", .vals = &alpha, .shape = &.{} },
+    });
+    var file = try loadFile(a, split_path, .flux2);
+    defer file.deinit();
+    try testing.expectEqual(@as(usize, 3), file.entries.len);
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const host = struct {
+        fn f32s(x: mlx.mlx_array, st: mlx.mlx_stream, out: []f32) !void {
+            var c = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_astype(&c, x, .float32, st));
+            _ = mlx.mlx_array_eval(c);
+            @memcpy(out, (mlx.mlx_array_data_float32(c) orelse return error.NoData)[0..out.len]);
+        }
+    }.f32s;
+    const xvals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const x = mlx.mlx_array_new_data(&xvals, &.{ 1, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const names = [3][]const u8{ "transformer_blocks.0.attn.to_q", "transformer_blocks.0.attn.to_k", "transformer_blocks.0.attn.to_v" };
+    for (names, 0..) |name, j| {
+        const e = file.find(name).?;
+        try testing.expectEqualSlices(c_int, &.{ 1, 1 }, mlx.getShape(e.kron));
+        try testing.expectEqualSlices(c_int, &.{ 8, 4 }, mlx.getShape(e.at)); // w2' transposed: [n, m]
+        try testing.expectEqual(@as(f32, 1.0), e.scale); // whole factors: the alpha tensor is not a ratio
+        var y: [4]f32 = undefined;
+        const d = try delta(x, .{ .at = e.at, .bt = e.bt, .scale = e.scale, .kron = e.kron }, cpu);
+        defer _ = mlx.mlx_array_free(d);
+        try host(d, cpu, &y);
+        for (0..4) |k| { // the child's delta is the fused delta's row third j
+            var want: f32 = 0;
+            for (0..8) |c| want += fused[(j * 4 + k) * 8 + c] * xvals[c];
+            try testing.expectApproxEqAbs(want, y[k], 1e-4);
+        }
+    }
+}
+
 test "loadFile scales a LoKr with no alpha tensor by its PEFT config, else a decomposed factor by the file's alpha" {
     try clearMlxError();
     const a = testing.allocator;

@@ -83,6 +83,16 @@ fields`. Same class: qwen4_exp's n-gram bounds sat behind a `std.debug.assert` (
 past fixed arrays; `validateQwen4Config` and `NgramTable.parse` now refuse by name, and a PLE the layer loop never
 installed is a load error.
 
+### A fused-QKV LoKr is not a fused LoRA — its chunk is a factor-1 LoKr
+Defect: ai-toolkit's FLUX.2 LoKr over BFL's fused `double_blocks.N.{img,txt}_attn.qkv` died at load with `a LoKr over
+a fused QKV linear is not supported (export it on split q/k/v)` (`error.LokrFusedSource`). Cause: the q/k/v chunk of
+`kron(w1, w2)` is not one Kronecker product — the fused delta's row blocks (3072) do not divide the chunk (4096) — so
+vLLM's fused-LoRA trick, replicate the shared down and split the up, does not transfer. Fix:
+`scripts/convert_lokr_qkv_split.py` re-exports each fused module as three per-target `[1,1]`-factor LoKr modules
+(`lokr_w1` `[[1.0]]`, `lokr_w2` = the chunk): a chunk of the fused delta verbatim, scale 1.0, `.none` targets. Guard:
+`a fused-QKV LoKr re-exported as per-target [1,1]-factor modules loads onto split q/k/v` (red on the fused file,
+green on the re-export).
+
 ### An affine bit-width MLX has no kernels for killed the server at warmup
 Defect: `Bonsai-27B-mlx-1bit` loaded everything, then died in warmup with `Unable to load kernel
 affine_dequantize_…_b_1`. Fix: affine bits outside {2,3,4,5,6,8} are refused at config parse
